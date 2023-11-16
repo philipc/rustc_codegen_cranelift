@@ -43,6 +43,7 @@
 //   4: sequence of null-terminated strings
 
 use object::pe::*;
+use object::write::coff::{FileHeader, Relocation, SectionHeader, Symbol, Writer};
 use object::{LittleEndian as LE, U16Bytes, U32Bytes};
 use std::ops::{Deref, DerefMut};
 
@@ -167,7 +168,7 @@ pub(crate) fn write_short_import(data: &mut DataWriter, dll_name: &str, import: 
 }
 
 pub(crate) fn write_import_descriptor(
-    data: &mut DataWriter,
+    data: &mut Vec<u8>,
     dll_name: &str,
     import_descriptor_symbol: &str,
     null_thunk_data_symbol: &str,
@@ -191,104 +192,124 @@ pub(crate) fn write_import_descriptor(
     //  [5]: external __NULL_IMPORT_DESCRIPTOR => undef
     //  [6]: external __NULL_THUNK_DATA => undef
 
+    let mut writer = Writer::new(data);
+
+    let import_descriptor_symbol = writer.add_name(import_descriptor_symbol.as_bytes());
+    let null_import_descriptor_symbol = writer.add_name(NULL_IMPORT_DESCRIPTOR_SYMBOL.as_bytes());
+    let null_thunk_data_symbol = writer.add_name(null_thunk_data_symbol.as_bytes());
+
+    writer.reserve_file_header();
+    writer.reserve_section_headers(2);
+
+    let import_directory_len = 20;
+    let import_directory_offset = writer.reserve_section(import_directory_len);
+    let import_directory_relocations_num = 3;
+    let import_directory_relocations = writer.reserve_relocations(import_directory_relocations_num);
+
+    let dll_name_len = dll_name.len() + 1;
+    let dll_name_offset = writer.reserve_section(dll_name_len);
+
+    writer.reserve_symbol_indices(7);
+    writer.reserve_symtab_strtab();
+
     // COFF File header:
-    let mut file = CoffFileWriter::new(data, IMAGE_FILE_MACHINE_AMD64);
+    writer
+        .write_file_header(FileHeader { machine: IMAGE_FILE_MACHINE_AMD64, ..Default::default() })
+        .unwrap();
 
     // Section table:
     //   [0] .idata$2: import directory entry
-    let import_directory_header = file.write_section_header(
-        ".idata$2",
-        IMAGE_SCN_ALIGN_4BYTES
+    writer.write_section_header(SectionHeader {
+        name: b".idata$2".into(),
+        pointer_to_raw_data: import_directory_offset,
+        size_of_raw_data: import_directory_len as u32,
+        number_of_relocations: import_directory_relocations_num as u32,
+        pointer_to_relocations: import_directory_relocations,
+        characteristics: IMAGE_SCN_ALIGN_4BYTES
             | IMAGE_SCN_CNT_INITIALIZED_DATA
             | IMAGE_SCN_MEM_READ
             | IMAGE_SCN_MEM_WRITE,
-    );
+        ..Default::default()
+    });
     //   [1] .idata$6: dll name
-    let dll_name_header = file.write_section_header(
-        ".idata$6",
-        IMAGE_SCN_ALIGN_2BYTES
+    writer.write_section_header(SectionHeader {
+        name: b".idata$6".into(),
+        pointer_to_raw_data: dll_name_offset,
+        size_of_raw_data: dll_name_len as u32,
+        characteristics: IMAGE_SCN_ALIGN_2BYTES
             | IMAGE_SCN_CNT_INITIALIZED_DATA
             | IMAGE_SCN_MEM_READ
             | IMAGE_SCN_MEM_WRITE,
-    );
+        ..Default::default()
+    });
 
     // [0] section .idata$2 data
-    CoffSectionRawData::new(&mut file, import_directory_header).reserve_bytes(20);
+    writer.write_section_zeroes(import_directory_len);
 
     // [0] section .idata$2 relocations
-    let import_descriptor_pointer_to_relocations = file.data.len() - file.offset;
-
-    let header = import_directory_header.get_mut(file.data);
-    header.number_of_relocations = u16(3);
-
-    header.pointer_to_relocations = u32(import_descriptor_pointer_to_relocations as u32);
-
-    // todo: CoffRelocWriter
-
     //   relocation 0: [3] import lookup table rva => points to UNDEF symbol .idata$4
-    file.data.write_pod(&ImageRelocation {
-        virtual_address: u32(0),
-        symbol_table_index: u32(3),
-        typ: u16(IMAGE_REL_AMD64_ADDR32NB),
+    writer.write_relocation(Relocation {
+        virtual_address: 0,
+        symbol: 3,
+        typ: IMAGE_REL_AMD64_ADDR32NB,
     });
     //   relocation 1: [2] name rva => points to DLL name section .idata$6
-    file.data.write_pod(&ImageRelocation {
-        virtual_address: u32(12),
-        symbol_table_index: u32(2),
-        typ: u16(IMAGE_REL_AMD64_ADDR32NB),
+    writer.write_relocation(Relocation {
+        virtual_address: 12,
+        symbol: 2,
+        typ: IMAGE_REL_AMD64_ADDR32NB,
     });
     //   relocation 2: [4] import address table rva => points to UNDEF symbol .idata$5
-    file.data.write_pod(&ImageRelocation {
-        virtual_address: u32(16),
-        symbol_table_index: u32(4),
-        typ: u16(IMAGE_REL_AMD64_ADDR32NB),
+    writer.write_relocation(Relocation {
+        virtual_address: 16,
+        symbol: 4,
+        typ: IMAGE_REL_AMD64_ADDR32NB,
     });
 
     // [1] section .idata$6 data
-    CoffSectionRawData::new(&mut file, dll_name_header).write_c_str(dll_name);
+    writer.write_section(dll_name.as_bytes());
+    writer.write(&[0]);
 
     // COFF symbol table:
-    let mut symbol_table = file.start_symbol_table();
-    symbol_table.add(
-        import_descriptor_symbol,
-        SymbolOptions {
-            section_number: 1,
-            storage_class: IMAGE_SYM_CLASS_EXTERNAL,
-            ..Default::default()
-        },
-    );
-    symbol_table.add(
-        ".idata$2",
-        SymbolOptions {
-            section_number: 1,
-            storage_class: IMAGE_SYM_CLASS_SECTION,
-            ..Default::default()
-        },
-    );
-    symbol_table.add(
-        ".idata$6",
-        SymbolOptions {
-            section_number: 2,
-            storage_class: IMAGE_SYM_CLASS_STATIC,
-            ..Default::default()
-        },
-    );
-    symbol_table.add(
-        ".idata$4",
-        SymbolOptions { storage_class: IMAGE_SYM_CLASS_SECTION, ..Default::default() },
-    );
-    symbol_table.add(
-        ".idata$5",
-        SymbolOptions { storage_class: IMAGE_SYM_CLASS_SECTION, ..Default::default() },
-    );
-    symbol_table.add(
-        NULL_IMPORT_DESCRIPTOR_SYMBOL,
-        SymbolOptions { storage_class: IMAGE_SYM_CLASS_EXTERNAL, ..Default::default() },
-    );
-    symbol_table.add(
-        null_thunk_data_symbol,
-        SymbolOptions { storage_class: IMAGE_SYM_CLASS_EXTERNAL, ..Default::default() },
-    );
+    writer.write_symbol(Symbol {
+        name: import_descriptor_symbol,
+        section_number: 1,
+        storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+        ..Default::default()
+    });
+    writer.write_symbol(Symbol {
+        name: b".idata$2".into(),
+        section_number: 1,
+        storage_class: IMAGE_SYM_CLASS_SECTION,
+        ..Default::default()
+    });
+    writer.write_symbol(Symbol {
+        name: b".idata$6".into(),
+        section_number: 2,
+        storage_class: IMAGE_SYM_CLASS_STATIC,
+        ..Default::default()
+    });
+    writer.write_symbol(Symbol {
+        name: b".idata$4".into(),
+        storage_class: IMAGE_SYM_CLASS_SECTION,
+        ..Default::default()
+    });
+    writer.write_symbol(Symbol {
+        name: b".idata$5".into(),
+        storage_class: IMAGE_SYM_CLASS_SECTION,
+        ..Default::default()
+    });
+    writer.write_symbol(Symbol {
+        name: null_import_descriptor_symbol,
+        storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+        ..Default::default()
+    });
+    writer.write_symbol(Symbol {
+        name: null_thunk_data_symbol,
+        storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+        ..Default::default()
+    });
+    writer.write_strtab();
 }
 
 pub(crate) fn write_null_thunk_data(data: &mut DataWriter, symbol: &str) {

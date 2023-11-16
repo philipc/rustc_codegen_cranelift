@@ -50,7 +50,7 @@ pub(crate) fn generate(dll_name: &str, imports: &[Import]) -> Vec<u8> {
 
     {
         // import descriptor member
-        let mut buf = DataWriter::new();
+        let mut buf = Vec::new();
         coff::write_import_descriptor(
             &mut buf,
             dll_name,
@@ -59,7 +59,7 @@ pub(crate) fn generate(dll_name: &str, imports: &[Import]) -> Vec<u8> {
         );
         members.push(ar_archive_writer::NewArchiveMember {
             member_name: dll_name.to_string(),
-            buf: Box::new(buf.into_data()),
+            buf: Box::new(buf),
             get_symbols: coff_get_symbols,
             mtime: 0,
             uid: 0,
